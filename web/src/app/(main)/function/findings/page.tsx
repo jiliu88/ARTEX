@@ -112,10 +112,11 @@ interface FindingRecordsState {
 
 interface FlatFindingsState extends FindingRecordsState {
   key: string;
+  failed: boolean;
 }
 
 const EMPTY_RECORDS: FindingRecordsState = { items: [], total: 0, loaded: false, loading: false };
-const EMPTY_FLAT_STATE: FlatFindingsState = { ...EMPTY_RECORDS, key: "" };
+const EMPTY_FLAT_STATE: FlatFindingsState = { ...EMPTY_RECORDS, key: "", failed: false };
 
 function findingGroupKey(group: FindingGroup) {
   return group.task_id === null ? UNASSIGNED_TASK : String(group.task_id);
@@ -349,7 +350,12 @@ export default function FindingsPage() {
   const loadFlat = React.useCallback(async () => {
     if (activeFlatKey.current !== flatKey) return;
     const request = ++flatRequest.current;
-    setFlat((current) => ({ ...(current.key === flatKey ? current : EMPTY_RECORDS), key: flatKey, loading: true }));
+    setFlat((current) => ({
+      ...(current.key === flatKey ? current : EMPTY_FLAT_STATE),
+      key: flatKey,
+      loading: true,
+      failed: false,
+    }));
     try {
       const result = await api.findingsPage({
         page: flatPage,
@@ -370,11 +376,12 @@ export default function FindingsPage() {
         total: result.total,
         loaded: true,
         loading: false,
+        failed: false,
       });
     } catch {
       if (request !== flatRequest.current || activeFlatKey.current !== flatKey) return;
       // Polling keeps the last successful snapshot visible.
-      setFlat((current) => ({ ...current, loading: false }));
+      setFlat((current) => ({ ...current, loading: false, failed: !current.loaded }));
     }
   }, [
     activeAssetScope,
@@ -449,11 +456,7 @@ export default function FindingsPage() {
       setGroupFindings((current) => ({
         ...current,
         [key]: {
-          items: current[key]?.items ?? [],
-          total: current[key]?.total ?? 0,
-          page: groupPage,
-          pageSize: groupPageSize,
-          loaded: current[key]?.loaded ?? false,
+          ...(current[key] ?? { ...EMPTY_RECORDS, page: groupPage, pageSize: groupPageSize }),
           loading: true,
         },
       }));
@@ -487,11 +490,9 @@ export default function FindingsPage() {
           ...current,
           [key]: {
             ...(current[key] ?? {
-              items: [],
-              total: 0,
+              ...EMPTY_RECORDS,
               page: groupPage,
               pageSize: groupPageSize,
-              loaded: false,
             }),
             loading: false,
           },
@@ -847,6 +848,13 @@ export default function FindingsPage() {
         {flat.key !== flatKey || (flatPageData.loading && !flatPageData.loaded) ? (
           <div className="flex min-h-36 items-center justify-center">
             <Spinner />
+          </div>
+        ) : flatPageData.failed ? (
+          <div className="flex min-h-36 items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
+            上报加载失败
+            <Button variant="link" size="sm" onClick={() => void loadFlat()}>
+              重试
+            </Button>
           </div>
         ) : (
           <>
