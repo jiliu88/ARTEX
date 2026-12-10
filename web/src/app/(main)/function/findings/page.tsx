@@ -48,7 +48,6 @@ import type {
   ActiveFindingRetest,
   Finding,
   FindingAssetNode,
-  FindingCaseListRow,
   FindingGroup,
   FindingStats,
   FindingStatus,
@@ -72,7 +71,7 @@ import {
 const FINDING_LIST_PREFERENCE_KEY = "artex_finding_list_preferences";
 const DEFAULT_FINDING_PAGE_SIZE = 100;
 
-// 列表视图:flat = 跨任务平铺大表(默认);grouped = 按任务分组折叠;
+// 列表视图:cases = 独立漏洞;flat = 跨任务原始上报;grouped = 按任务分组折叠;
 // asset = 左侧资产树 + 右侧该子树下的发现。
 type FindingView = "cases" | "flat" | "grouped" | "asset";
 
@@ -99,26 +98,24 @@ const EMPTY_ASSET_TREE: AssetTreeState = {
 };
 
 // 分组视图里每个已展开任务组自带一份分页状态,彼此独立。
-interface GroupFindingsState {
-  caseRows: FindingCaseListRow[];
-  items: Finding[];
-  total: number;
+interface GroupFindingsState extends FindingRecordsState {
   page: number;
   pageSize: number;
-  loaded: boolean;
-  loading: boolean;
 }
 
-// 平铺视图的页码单独放 state(而非塞进快照),筛选一变就能连带重置并触发重新加载。
-interface FlatFindingsState {
-  caseRows: FindingCaseListRow[];
+interface FindingRecordsState {
   items: Finding[];
   total: number;
   loaded: boolean;
   loading: boolean;
 }
 
-const EMPTY_FLAT_STATE: FlatFindingsState = { caseRows: [], items: [], total: 0, loaded: false, loading: false };
+interface FlatFindingsState extends FindingRecordsState {
+  key: string;
+}
+
+const EMPTY_RECORDS: FindingRecordsState = { items: [], total: 0, loaded: false, loading: false };
+const EMPTY_FLAT_STATE: FlatFindingsState = { ...EMPTY_RECORDS, key: "" };
 
 function findingGroupKey(group: FindingGroup) {
   return group.task_id === null ? UNASSIGNED_TASK : String(group.task_id);
@@ -251,23 +248,13 @@ export default function FindingsPage() {
     return () => window.clearTimeout(timer);
   }, [search]);
 
-  // setFindings 同时改写两个视图缓存里的同一条发现,切换视图不会看到过期状态。
+  // 同步原始上报列表和已展开任务中的行。
   const setFindings = React.useCallback((update: (current: Finding[]) => Finding[]) => {
-    function applyUpdate<T extends { items: Finding[]; caseRows: FindingCaseListRow[] }>(current: T): T {
-      const items = update(current.items);
-      const byId = new Map(items.map((f) => [findingRowKey(f), f]));
-      const caseRows = current.caseRows.flatMap((row) => {
-        if (row.case) return [row];
-        const finding = row.finding ? byId.get(findingRowKey(row.finding)) : undefined;
-        return finding ? [{ ...row, finding }] : [];
-      });
-      return { ...current, items, caseRows };
-    }
-    setFlat(applyUpdate);
+    setFlat((current) => ({ ...current, items: update(current.items) }));
     setGroupFindings((current) => {
       const next: Record<string, GroupFindingsState> = {};
       for (const [key, state] of Object.entries(current)) {
-        next[key] = applyUpdate(state);
+        next[key] = { ...state, items: update(state.items) };
       }
       return next;
     });
@@ -326,7 +313,8 @@ export default function FindingsPage() {
           assetScope: view === "asset" ? (assetScope ?? undefined) : undefined,
         },
         ids: [...selectedIds],
-        includeOriginals,
+        consolidated: view === "cases",
+        includeOriginals: view === "cases" && includeOriginals,
       });
       setExportOpen(false);
       toast.success("已开始下载导出文件");
@@ -352,46 +340,46 @@ export default function FindingsPage() {
 
   // 资产视图右侧列表 = 平铺列表 + 选中子树的筛选,所以两个视图共用一份列表状态。
   const activeAssetScope = view === "asset" ? assetScope : null;
+  const flatKey = JSON.stringify([filterFingerprint, flatPage, flatPageSize, activeAssetScope]);
+  const activeFlatKey = React.useRef(flatKey);
+  activeFlatKey.current = flatKey;
+  const flatPageData = flat.key === flatKey ? flat : EMPTY_FLAT_STATE;
 
-  // loadFlat 拉取平铺视图的当前页;task 筛选交给后端,与分组视图共用同一批筛选条件。
+  // 列表每行是一条原始上报，按相同筛选条件由服务端分页。
   const loadFlat = React.useCallback(async () => {
-    const requestFilter = filterFingerprint;
-    if (activeFilterFingerprint.current !== requestFilter) return;
+    if (activeFlatKey.current !== flatKey) return;
     const request = ++flatRequest.current;
-    setFlat((current) => ({ ...current, loading: true }));
+    setFlat((current) => ({ ...(current.key === flatKey ? current : EMPTY_RECORDS), key: flatKey, loading: true }));
     try {
-      const result = await api.findingCases(
-        {
-          page: flatPage,
-          pageSize: flatPageSize,
-          severity,
-          status,
-          vulnclass,
-          task,
-          query,
-          sort,
-          assetScope: activeAssetScope ?? undefined,
-          ...dateRange,
-        },
-        true,
-      );
-      if (request !== flatRequest.current || activeFilterFingerprint.current !== requestFilter) return;
+      const result = await api.findingsPage({
+        page: flatPage,
+        pageSize: flatPageSize,
+        severity,
+        status,
+        vulnclass,
+        task,
+        query,
+        sort,
+        assetScope: activeAssetScope ?? undefined,
+        ...dateRange,
+      });
+      if (request !== flatRequest.current || activeFlatKey.current !== flatKey) return;
       setFlat({
-        caseRows: result.items,
-        items: result.items.flatMap((row) => (row.finding ? [row.finding] : [])),
+        key: flatKey,
+        items: result.items,
         total: result.total,
         loaded: true,
         loading: false,
       });
     } catch {
-      if (request !== flatRequest.current || activeFilterFingerprint.current !== requestFilter) return;
+      if (request !== flatRequest.current || activeFlatKey.current !== flatKey) return;
       // Polling keeps the last successful snapshot visible.
       setFlat((current) => ({ ...current, loading: false }));
     }
   }, [
     activeAssetScope,
     dateRange,
-    filterFingerprint,
+    flatKey,
     flatPage,
     flatPageSize,
     severity,
@@ -461,7 +449,6 @@ export default function FindingsPage() {
       setGroupFindings((current) => ({
         ...current,
         [key]: {
-          caseRows: current[key]?.caseRows ?? [],
           items: current[key]?.items ?? [],
           total: current[key]?.total ?? 0,
           page: groupPage,
@@ -471,26 +458,22 @@ export default function FindingsPage() {
         },
       }));
       try {
-        const result = await api.findingCases(
-          {
-            page: groupPage,
-            pageSize: groupPageSize,
-            severity,
-            status,
-            vulnclass,
-            task: key,
-            query,
-            sort,
-            ...dateRange,
-          },
-          true,
-        );
+        const result = await api.findingsPage({
+          page: groupPage,
+          pageSize: groupPageSize,
+          severity,
+          status,
+          vulnclass,
+          task: key,
+          query,
+          sort,
+          ...dateRange,
+        });
         if (groupRequests.current[key] !== request || activeFilterFingerprint.current !== requestFilter) return;
         setGroupFindings((current) => ({
           ...current,
           [key]: {
-            caseRows: result.items,
-            items: result.items.flatMap((row) => (row.finding ? [row.finding] : [])),
+            items: result.items,
             total: result.total,
             page: result.page,
             pageSize: result.page_size,
@@ -504,7 +487,6 @@ export default function FindingsPage() {
           ...current,
           [key]: {
             ...(current[key] ?? {
-              caseRows: [],
               items: [],
               total: 0,
               page: groupPage,
@@ -600,11 +582,11 @@ export default function FindingsPage() {
   // 资产视图只查一次(见下面的 return),它的左树是导航结构,没必要每 5 秒重算。
   // 等偏好水合后再发首个请求,否则会先按默认视图/筛选白拉一次。
   React.useEffect(() => {
-    if (!preferencesHydrated) return;
+    if (!preferencesHydrated || view === "cases") return;
     void activeRetestFingerprint; // 包括不定时轮询的资产视图，也在复测结束后刷新处置状态。
     const refresh = () => {
       if (view === "flat" || view === "asset") {
-        if (!flatStateRef.current.loading) void loadFlat();
+        if (!flatStateRef.current.loading || flatStateRef.current.key !== flatKey) void loadFlat();
         return;
       }
       void refreshGroups();
@@ -618,7 +600,7 @@ export default function FindingsPage() {
     if (view === "asset") return;
     const timer = setInterval(refresh, 5000);
     return () => clearInterval(timer);
-  }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
+  }, [activeRetestFingerprint, flatKey, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
 
   React.useEffect(() => {
     const lastPage = Math.max(1, Math.ceil(groupTotal / pageSize));
@@ -626,10 +608,10 @@ export default function FindingsPage() {
   }, [groupTotal, page, pageSize]);
 
   React.useEffect(() => {
-    if (!flat.loaded) return;
-    const lastPage = Math.max(1, Math.ceil(flat.total / flatPageSize));
+    if (!flatPageData.loaded) return;
+    const lastPage = Math.max(1, Math.ceil(flatPageData.total / flatPageSize));
     if (flatPage > lastPage) setFlatPage(lastPage);
-  }, [flat.loaded, flat.total, flatPage, flatPageSize]);
+  }, [flatPageData.loaded, flatPageData.total, flatPage, flatPageSize]);
 
   // Whole-table aggregates (stat cards + vuln-class options) — independent of the
   // current page, so they stay exact.
@@ -820,25 +802,27 @@ export default function FindingsPage() {
     }
   }
 
+  const severityStats = view === "cases" ? (stats.distinct ?? stats) : stats;
   const statCards = [
     { label: "独立漏洞", value: stats.distinct?.total ?? stats.total, icon: BugIcon },
     { label: "上报记录", value: stats.total, tone: "text-amber-500", icon: ClockIcon },
-    { label: "严重", value: stats.distinct?.critical ?? stats.critical, tone: "text-rose-600", icon: ShieldAlertIcon },
-    { label: "高危", value: stats.distinct?.high ?? stats.high, tone: "text-red-500", icon: TriangleAlertIcon },
-    { label: "中危", value: stats.distinct?.medium ?? stats.medium, tone: "text-amber-500", icon: TriangleAlertIcon },
-    { label: "低危", value: stats.distinct?.low ?? stats.low, tone: "text-slate-500", icon: InfoIcon },
+    { label: "严重", value: severityStats.critical, tone: "text-rose-600", icon: ShieldAlertIcon },
+    { label: "高危", value: severityStats.high, tone: "text-red-500", icon: TriangleAlertIcon },
+    { label: "中危", value: severityStats.medium, tone: "text-amber-500", icon: TriangleAlertIcon },
+    { label: "低危", value: severityStats.low, tone: "text-slate-500", icon: InfoIcon },
   ];
 
-  // 导出弹窗里「当前筛选」的条数:两个视图的筛选一致,只是统计口径来源不同。
+  // 「按漏洞」导出合并结果，其余视图按原始上报计数。
   // 平铺与资产视图共用 flat 列表状态,分组视图的口径来自组接口的 finding_total。
   const [caseTotal, setCaseTotal] = React.useState(0);
-  const filteredTotal = view === "cases" ? caseTotal : view === "grouped" ? total : flat.total;
+  const filteredTotal = view === "cases" ? caseTotal : view === "grouped" ? total : flatPageData.total;
   const assetPath = React.useMemo(
     () => (view === "asset" ? assetPathOf(assetTree.nodes, assetScope) : []),
     [assetScope, assetTree.nodes, view],
   );
 
   const rowProps = {
+    taskNames: new Map((stats.tasks ?? []).map((task) => [String(task.id), task.name?.trim()])),
     selectedIds,
     onToggleSelected: toggleSelected,
     onToggleSelectedPage: toggleSelectedPage,
@@ -860,23 +844,17 @@ export default function FindingsPage() {
   const flatListCard = (
     <Card className="gap-0 py-0">
       <CardContent className="px-0">
-        {flat.loading && !flat.loaded ? (
+        {flat.key !== flatKey || (flatPageData.loading && !flatPageData.loaded) ? (
           <div className="flex min-h-36 items-center justify-center">
             <Spinner />
           </div>
         ) : (
           <>
-            <FindingsTable
-              items={flat.items}
-              caseRows={flat.caseRows}
-              presentation={view === "asset" ? "asset" : "records"}
-              selectAllLabel="选择当前页全部"
-              {...rowProps}
-            />
+            <FindingsTable items={flatPageData.items} {...rowProps} />
             <TablePagination
               page={flatPage}
               pageSize={flatPageSize}
-              total={flat.total}
+              total={flatPageData.total}
               onPageChange={setFlatPage}
               onPageSizeChange={(nextSize) => {
                 setFlatPageSize(nextSize);
@@ -1097,7 +1075,7 @@ export default function FindingsPage() {
                     </button>
                   </React.Fragment>
                 ))}
-                <span className="ml-auto shrink-0 text-xs tabular-nums">共 {flat.total} 条</span>
+                <span className="ml-auto shrink-0 text-xs tabular-nums">共 {flatPageData.total} 条</span>
               </div>
               {flatListCard}
             </div>
@@ -1119,7 +1097,6 @@ export default function FindingsPage() {
               const key = findingGroupKey(group);
               const groupOpen = expandedGroups.has(key);
               const state = groupFindings[key] ?? {
-                caseRows: [],
                 items: [],
                 total: group.count,
                 page: 1,
@@ -1194,8 +1171,6 @@ export default function FindingsPage() {
                         <>
                           <FindingsTable
                             items={state.items}
-                            caseRows={state.caseRows}
-                            presentation="task"
                             selectAllLabel="选择本组当前页全部"
                             {...rowProps}
                           />
@@ -1337,22 +1312,25 @@ export default function FindingsPage() {
 
             <div className="flex flex-col gap-2">
               <span className="text-xs text-muted-foreground">导出格式</span>
-              <div className="flex items-center gap-2">
-                <Checkbox
-                  id="include-original-reports"
-                  checked={includeOriginals}
-                  onCheckedChange={(v) => setIncludeOriginals(v === true)}
-                />
-                <label htmlFor="include-original-reports" className="text-sm">
-                  包含原始子报告（默认每个文件夹一份统一报告）
-                </label>
-              </div>
+              {view === "cases" && (
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id="include-original-reports"
+                    checked={includeOriginals}
+                    onCheckedChange={(v) => setIncludeOriginals(v === true)}
+                  />
+                  <label htmlFor="include-original-reports" className="text-sm">
+                    包含原始子报告（默认每个文件夹一份统一报告）
+                  </label>
+                </div>
+              )}
               <RadioGroup value={exportFormat} onValueChange={(v) => setExportFormat(v as typeof exportFormat)}>
                 <label htmlFor="export-format-md-single" className="flex items-center gap-2 text-sm">
                   <RadioGroupItem id="export-format-md-single" value="md-single" /> Markdown 汇总报告（单个 .md 文件）
                 </label>
                 <label htmlFor="export-format-md-zip" className="flex items-center gap-2 text-sm">
-                  <RadioGroupItem id="export-format-md-zip" value="md-zip" /> Markdown 分文件（一漏洞一 .md,打包 .zip）
+                  <RadioGroupItem id="export-format-md-zip" value="md-zip" />
+                  Markdown 分文件（每{view === "cases" ? "个漏洞" : "条上报"}一份 .md，打包 .zip）
                 </label>
                 <label htmlFor="export-format-csv" className="flex items-center gap-2 text-sm">
                   <RadioGroupItem id="export-format-csv" value="csv" /> CSV 表格（.csv）
